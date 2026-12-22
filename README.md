@@ -1,8 +1,8 @@
 # ThirdReality Home Assistant Speaker (`3RAB01090D`) Firmware Hardening & Self-Healing Patches
 
-Persistent OverlayFS reliability, Wi-Fi/SDIO self-healing, DHCP, D-Bus, and Voice Assistant patches for the **ThirdReality Linux Voice Assistant Smart Speaker (`3RAB01090D`, Firmware `1.02.04`)**.
+Persistent OverlayFS reliability, Wi-Fi/SDIO self-healing, silent-link-death recovery, hung-`netmonitor` watchdog, DHCP, D-Bus, and Voice Assistant patches for the **ThirdReality Linux Voice Assistant Smart Speaker (`3RAB01090D`, Firmware `1.02.07`)**.
 
-![Version](https://img.shields.io/badge/version-1.02.04%2Bmilliner2-blue?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.02.07%2Bmilliner3-blue?style=for-the-badge)
 ![Hardware](https://img.shields.io/badge/hardware-ThirdReality_3RAB01090D-00A8E8?style=for-the-badge)
 ![SoC](https://img.shields.io/badge/SoC-Amlogic_A113X_%2F_Linux_5.4.180-FF6B00?style=for-the-badge&logo=linux&logoColor=white)
 ![Home Assistant](https://img.shields.io/badge/Home_Assistant-ESPHome_%2B_Sendspin-41BDF5?style=for-the-badge&logo=homeassistant&logoColor=white)
@@ -25,7 +25,7 @@ The **ThirdReality Home Assistant Speaker (`3RAB01090D`)** is an Amlogic `A113X`
 
 | Component | Specification / Path |
 | :--- | :--- |
-| **Model / Stock Firmware** | `ThirdReality 3RAB01090D` / Firmware `1.02.04` (`linux-voice-assistant-cpp` / ESPHome `2025.9.0`) |
+| **Model / Stock Firmware** | `ThirdReality 3RAB01090D` / Firmware `1.02.07` (`linux-voice-assistant-cpp` / ESPHome `2025.9.0`, `S04speaker-crash`, `network-policy.sh`) |
 | **SoC / Kernel** | Amlogic `AXG A113X S420` (`aarch64`), `Linux 5.4.180` |
 | **Wi-Fi / Bluetooth Radio** | Ampak `AP6212A` (`Broadcom BCM43438A1` 2.4 GHz 802.11b/g/n) on SDIO bus `ffe05000.sdio` (`mmc0:0001`), driver `/lib/modules/5.4.180/kernel/drivers/amlogic/wifi/bcmdhd/dhd.ko` |
 | **Root Filesystem Layout** | Read-only UBIFS base image mounted at `/rom` (`/dev/ubi0_0`) with read-write persistent UBIFS OverlayFS upper layer at `/data/overlay/upper` (`/dev/ubi1_0`) |
@@ -34,19 +34,19 @@ The **ThirdReality Home Assistant Speaker (`3RAB01090D`)** is an Amlogic `A113X`
 
 ---
 
-## 2. Root Cause Analysis: 7 Bugs Causing Offline & Unresponsive Speakers
+## 2. Root Cause Analysis: 7+ Bugs Causing Offline & Unresponsive Speakers
 
-In stock firmware `1.02.04`, speakers periodically drop off Wi-Fi or become unresponsive in Home Assistant for days until physically unplugged. Investigation of the live filesystem, kernel ring buffer (`dmesg`), and `aarch64` disassembly of `/usr/bin/multi_wifi_load_driver` uncovered **7 distinct bugs**:
+In stock firmware `1.02.04`–`1.02.07`, speakers periodically drop off Wi-Fi or become unresponsive in Home Assistant for days until physically unplugged. Investigation of the live filesystem, kernel ring buffer (`dmesg`), and `aarch64` disassembly of `/usr/bin/multi_wifi_load_driver` uncovered **7 distinct firmware bugs**, plus silent-link-death and hung-`netmonitor` blind spots addressed in **`1.02.07+milliner3`**:
 
-| # | Bug / Component | Stock `1.02.04` Behavior | Patched `1.02.04+milliner2` Behavior |
+| # | Bug / Component | Stock `1.02.04`–`1.02.07` Behavior | Patched `1.02.07+milliner3` Behavior |
 | :--- | :--- | :--- | :--- |
-| **1** | **`netmonitor` Has Zero Wi-Fi or DHCP Recovery** (`/usr/share/thirdreality/script/netmonitor`) | `netDownAction()` only writes `"status": "disconnected"` to `/data/conf/device.json` and touches `/tmp/net_disconnected` (causing the speaker's LED ring to flash red when tapped). It **never** calls `wpa_cli`, never restarts `udhcpc`, and never resets `wlan0`. Once Wi-Fi or DHCP drops, the speaker stays offline forever until unplugged. | Implements a multi-stage self-healing state machine: triggers `wpa_cli -i wlan0 scan` + `reassociate` at `15s`, `30s`, and `45s`, resets `wlan0` (`dhd_stop`/`dhd_open`) + `wpa_supplicant` + `udhcpc` at `60s`, auto-recovers missing DHCP leases after `12s`, and performs a rate-limited hardware reboot (max once per 30m) if `wlan0` remains unrecoverable after 3 reset cycles. |
-| **2** | **`multi_wifi_load_driver` 10ms SDIO Enumeration Race & Permanent `SDIO_POWER_DOWN`** (`/etc/init.d/S39wifi` & `/usr/bin/multi_wifi_load_driver`) | `S39wifi stop` calls `multi_wifi_load_driver station 0`, which unloads `dhd.ko` and issues `ioctl(/dev/wifi_power, 0x6d04)` (`SDIO_POWER_DOWN`), removing `mmc0:0001`. When `S39wifi start` runs `multi_wifi_load_driver station 1`, it calls `ioctl(0x6d03)` (`SDIO_POWER_UP`), sleeps only **10 ms** (`usleep(10000)` at `0x29c8`), and checks `/sys/bus/mmc/devices/mmc0:0001/mmc0:0001:1/device`. Because `meson-gx-mmc` takes **220–245 ms** to re-enumerate SDIO, the check fails at 10 ms, falls into a 15s USB fallback loop (`0x2a00`), and calls **`ioctl(0x6d04)` (`SDIO_POWER_DOWN`) at `0x2a68`**, permanently powering off the Wi-Fi chip! | `S39wifi stop` / `restart` no longer calls `multi_wifi_load_driver station 0`, and `S39wifi start` only calls `multi_wifi_load_driver station 1` if `/sys/class/net/wlan0` does not exist yet. Cycling `ifconfig wlan0 down` -> `ifconfig wlan0 up` invokes `dhd_stop` and `dhd_open` (`wl_android_wifi_on`, `WL_REG_ON` + 200ms delay + `sdio_sw_reset` + `fw_bcm43438a1.bin` firmware reload) safely inside `dhd.ko` without unloading the module or removing `mmc0:0001`. |
-| **3** | **Inverted `ssidCheck()` False Positive When `wlan0` Is Missing** (`/usr/share/thirdreality/script/netmonitor`) | Stock `ssidCheck()` runs `if iw dev wlan0 link 2>/dev/null \| grep -q "Not connected"; then return 1; else return 0; fi`. When `wlan0` does not exist (`No such device (-19)` on stderr), stdout is **empty**, so `grep -q "Not connected"` returns `1` and `ssidCheck()` returns **`0` (connected!)**, permanently blinding `netmonitor`. | Replaced `ssidCheck()` with `[ -d /sys/class/net/wlan0 ] && iw dev wlan0 link 2>/dev/null \| grep -q "^Connected to "`, requiring `wlan0` to exist and actively report an associated BSSID. |
-| **4** | **Broadcom `dhd.ko` Wedges on UniFi `Lock to AP` Rejections (`status=769`)** (UniFi Controller + `dhd.ko`) | When a speaker is locked to a specific AP in UniFi (`fixed_ap_enabled: true`) and that AP reboots or deauths, `wpa_supplicant` attempts to roam to a neighboring AP, which rejects the 802.11 Association Request with `status=769`. This triggers a bug in `dhd.ko` (`wl_handle_assoc_fail : Event:0 Wrong bssid:00:00:00:00:20:00` -> `DISCONNECING clean up failed!`), wedging the driver's state machine. | Documented the required UniFi configuration (`fixed_ap_enabled: false`) and added automatic `dhd_stop`/`dhd_open` state-machine reset in `S39wifi` + `netmonitor` if `dhd.ko` ever enters a stuck disconnecting state. |
-| **5** | **Non-Executable (`0644`) BCM43438 Power-Save Hook** (`/usr/share/udhcpc/default.script.d/disable-wifi-powersave`) | ThirdReality included a hook to run `iw dev wlan0 set power_save off` after DHCP (noting that BCM43438 power save causes 100–500 ms latency spikes), but shipped the file with mode **`0644` (`-rw-r--r--`)**. Because `/usr/share/udhcpc/default.script` checks `[ -f "${hook}" -a -x "${hook}" ] \|\| continue`, the hook was **never executed**, leaving `power_save on`. | Sets `chmod 0755` on `/usr/share/udhcpc/default.script.d/disable-wifi-powersave` and additionally enforces `iw dev wlan0 set power_save off` in `S39wifi` and `netmonitor`. |
-| **6** | **Aggressive 3s DHCP Timeout & `2&>1` Redirection Bug** (`/etc/init.d/S41dhcpcd`) | Stock `S41dhcpcd` ran `/sbin/udhcpc -i wlan0 -A 1 -T 1 -b` (1s timeout), causing brief Wi-Fi roams to fall back to `avahi-autoipd` (`169.254.x.x`). Line 10 also contained `kill -9 $(pidof udhcpc) > /dev/null 2&>1`, a shell syntax bug that backgrounded `kill ... 2` and wrote a stray file `/1` into `/data/overlay/upper/1`. | Fixed redirection to `2>&1`, removed `/data/overlay/upper/1`, created `/var/lib/ntp` (stopping `ntpd` drift-file errors every 2 hours), and relaxed `udhcpc` to `-i wlan0 -A 5 -T 3 -t 5 -b`. |
-| **7** | **`S49ntp` vs `S99ha-speaker` Boot Race, Missing `:6053` Watchdog & `/var/pulse` UBIFS Leak** (`S99ha-speaker` & `S30dbus`) | 1) `S49ntp` runs `ntpdate.sh &` in the background (which deletes `/tmp/ha_disable_voice` once NTP syncs), while `S99ha-speaker` runs later and unconditionally executes `touch /tmp/ha_disable_voice`. If `ntpdate.sh` finishes first, voice assistant never starts.<br>2) `S99ha-speaker` only checked `kill -0` on `voice-assistant.pid` without checking if TCP `:6053` was actually listening.<br>3) Because `/var/lib/dbus` is a symlink to `/tmp/dbus` (`tmpfs`), `S30dbus` generated a new random 32-byte `machine-id` on every boot, leaking 4 new `<machine-id>-*.simple` files into `/var/pulse` on UBIFS flash per reboot (565+ leaked files). | 1) `S99ha-speaker` only sets `DISABLE_VOICE` at boot if `ntpd` is not yet running, and clears stale boot locks in `monitor_loop`.<br>2) Monitors `netstat -tlne \| grep -q ":6053 "` and restarts `linux-voice-assistant-cpp` if port `:6053` stops listening for 30s.<br>3) `S30dbus` and `S99ha-speaker` persist `/etc/machine-id` across reboots and automatically prune orphaned `/var/pulse/*` files on startup. |
+| **1** | **`netmonitor` Has Zero Wi-Fi or DHCP Recovery** (`/usr/share/thirdreality/script/netmonitor`) | Stock `1.02.07` switched to local-only `wifi_local_ready` polling without external probes, which is cleaner, but still **never** calls `wpa_cli`, never restarts `udhcpc`, never checks gateway reachability, and never resets `wlan0`. Once Wi-Fi/DHCP/link drops, the speaker stays offline until unplugged. | Rebased onto stock `1.02.07` local-only monitoring (no external `curl` probes): runs `wpa_cli scan` + `reassociate` at `15s`/`30s`/`45s`, resets `wlan0` (`dhd_stop`/`dhd_open`) + `wpa_supplicant` + `udhcpc` at `60s`, escalates DHCP failures after 5 cycles (`~60s`), recovers **silent link death** when `iw link` stays associated but gateway ARP/ICMP fails, and executes a rate-limited reboot (with `reboot -f` fallback) after 3 failed reset cycles. |
+| **2** | **`multi_wifi_load_driver` 10ms SDIO Enumeration Race & Permanent `SDIO_POWER_DOWN`** (`/etc/init.d/S39wifi` & `/usr/bin/multi_wifi_load_driver`) | Still unchanged in `1.02.07`: `S39wifi stop` calls `multi_wifi_load_driver station 0`, unloading `dhd.ko` and issuing `ioctl(/dev/wifi_power, 0x6d04)`. When `S39wifi start` runs `station 1`, it sleeps only **10 ms** (`usleep(10000)` at `0x29c8`), misses the `220–245 ms` `meson-gx-mmc` enumeration window, falls into a 15s USB search loop, and permanently calls **`ioctl(0x6d04)` (`SDIO_POWER_DOWN`)**. | `S39wifi stop` / `restart` no longer calls `multi_wifi_load_driver station 0`, and `S39wifi start` only calls `station 1` if `/sys/class/net/wlan0` does not exist yet. Cycling `ifconfig wlan0 down` -> `up` reloads `fw_bcm43438a1.bin` safely inside `dhd.ko`. |
+| **3** | **Inverted `ssidCheck()` False Positive (Legacy `1.02.04`) & Hung-`netmonitor` Blind Spot** (`/usr/share/thirdreality/script/netmonitor` + `S99ha-speaker`) | Older stock `1.02.04` used `! grep -q "Not connected"` (returning connected when `wlan0` disappeared). Additionally, in a Dec 2026 lockup, `device.json` stopped updating for 4.5 days with no `.last_wifi_reboot`, because `S99ha-speaker` only checked `kill -0` on `netmonitor.pid` — which still succeeds if `netmonitor` blocks in `iw`/`dhd`. | Uses `[ -d /sys/class/net/wlan0 ] && iw dev wlan0 link 2>/dev/null \| grep -q "^Connected to "` and writes a monotonic `/proc/uptime` heartbeat to `/tmp/netmonitor.heartbeat` on every loop iteration. `S99ha-speaker` checks heartbeat staleness (`>= 180s`) **first** (without calling `iw`/`ip`/`ping`), `kill -9` + restarts a hung `netmonitor`, and triggers a rate-limited reboot (`reboot` + `sleep 15; reboot -f`) on repeat hangs (`>= 2`). |
+| **4** | **Broadcom `dhd.ko` Wedges on UniFi `Lock to AP` Rejections (`status=769`)** (UniFi Controller + `dhd.ko`) | When `fixed_ap_enabled: true` is set and the AP reboots/deauths, neighboring APs reject roams with `status=769`, wedging `dhd.ko` (`DISCONNECING clean up failed!`). | Disable `fixed_ap_enabled` in UniFi; automatic `dhd_stop`/`dhd_open` recovery in `S39wifi` + `netmonitor` v3 heals stuck states. |
+| **5** | **Non-Executable (`0644`) BCM43438 Power-Save Hook** (`/usr/share/udhcpc/default.script.d/disable-wifi-powersave`) | Still shipped as **`0644`** in `1.02.07`, so `udhcpc` `default.script` skips `iw dev wlan0 set power_save off` on every DHCP bound/renew. | Sets `chmod 0755` on `disable-wifi-powersave` and enforces `power_save off` in `S39wifi` and `netmonitor`. |
+| **6** | **Aggressive 3s DHCP Timeout & `2&>1` Redirection Bug** (`/etc/init.d/S41dhcpcd`) | Still unchanged in `1.02.07`: `udhcpc -i wlan0 -A 1 -T 1 -b` times out rapidly on brief roams, and `kill -9 $(pidof udhcpc) > /dev/null 2&>1` writes a stray `/1` file into `/data/overlay/upper/1`. | Fixed redirection to `2>&1`, removed `/data/overlay/upper/1`, created `/var/lib/ntp`, and relaxed `udhcpc` to `-i wlan0 -A 5 -T 3 -t 5 -b`. |
+| **7** | **`S30dbus` Machine-ID Leak & `S99ha-speaker` `:6053` Watchdog** (`S30dbus` & `S99ha-speaker`) | `S30dbus` is still unchanged in `1.02.07`, regenerating a random `machine-id` in `/tmp/dbus` every boot and leaking `/var/pulse/<machine-id>-*.simple` files onto UBIFS flash. Stock `1.02.07` `S99ha-speaker` fixed the NTP boot race (`NTP_DONE`/`SPEAKER_READY`), added `S04speaker-crash`, and switched `pulseaudio` to non-reboot backoff restart — but still lacks a TCP `:6053` listener watchdog. | Preserves **all** stock `1.02.07` `S99ha-speaker` features (`S04speaker-crash`, `network-policy.sh`, `NTP_DONE`/`SPEAKER_READY`, `flock`, `first_wifi_connected` chime, `pulseaudio` backoff) while persisting `/etc/machine-id` in `S30dbus`/`S99ha-speaker`, pruning orphaned `/var/pulse/*`, guarding HUP/XDG/D-Bus env vars, adding the 60s TCP `:6053` listener watchdog, and adding the hung-`netmonitor` heartbeat watchdog. |
 
 ---
 
@@ -82,23 +82,30 @@ By keeping `dhd.ko` loaded and using `ifconfig wlan0 down` -> `ifconfig wlan0 up
 
 ---
 
-## 4. Self-Healing Network Monitor Workflow (`netmonitor` v2)
+## 4. Self-Healing Network Monitor Workflow (`netmonitor` v3 + `S99ha-speaker` Watchdog)
 
 ```mermaid
 flowchart TD
-    Loop["netmonitor Loop (3s disconnected / 60s connected)"] --> CheckWlan{"[ -d /sys/class/net/wlan0 ] &&<br/>iw dev wlan0 link == Connected?"}
+    Sup["S99ha-speaker monitor_loop (10s, no iw/ip/ping first)"] --> HBCheck{"/tmp/netmonitor.heartbeat<br/>stale >= 180s or dead?"}
+    HBCheck -- "Yes (hang #1)" --> KillRestart["kill -9 netmonitor & restart"]
+    HBCheck -- "Yes (hang >= 2)" --> SupReboot["maybe_rate_limited_reboot<br/>(uptime >= 300s, reboot -f fallback)"]
+    HBCheck -- "No" --> Loop["netmonitor v3 Loop (3s down / 5s gw retry / 30s up)"]
+
+    Loop --> TouchHB["Write /proc/uptime to /tmp/netmonitor.heartbeat"]
+    TouchHB --> CheckWlan{"[ -d /sys/class/net/wlan0 ] &&<br/>iw dev wlan0 link == Connected?"}
     CheckWlan -- "Yes" --> DisablePS["iw dev wlan0 set power_save off"]
     DisablePS --> CheckIP{"Has valid global IPv4 &<br/>default route on wlan0?"}
-    CheckIP -- "No (12s / 4 checks)" --> FixDHCP["Kill avahi-autoipd &<br/>/etc/init.d/S41dhcpcd restart"]
-    CheckIP -- "Yes" --> CheckNet["HTTP 204 Check (gstatic / apple)<br/>or Local Default Gateway Ping"]
-    CheckNet -- "Pass" --> Connected["State: connected"]
-    CheckNet -- "Fail (3x)" --> NoInternet["State: connected_no_internet"]
+    CheckIP -- "No (12s / 4 checks)" --> FixDHCP["Kill avahi-autoipd &<br/>S41dhcpcd restart"]
+    FixDHCP -- "5 cycles (~60s)" --> ResetStack
+    CheckIP -- "Yes" --> CheckGW{"gatewayCheck()<br/>(local gateway ping only, no curl)"}
+    CheckGW -- "Pass" --> Connected["State: connected + ensure_dns_config (sleep 30s)"]
+    CheckGW -- "Fail (silent link death)" --> GWEsc["15s: reassociate | 30s: scan+reassociate | 60s: reset_wifi_stack"]
 
     CheckWlan -- "No (wifi_fail_count++)" --> Stage1{"wifi_fail_count in<br/>15s / 30s / 45s?"}
-    Stage1 -- "Yes" --> WpaReassoc["wpa_cli -i wlan0 scan && sleep 2 &&<br/>wpa_cli -i wlan0 reassociate"]
-    Stage1 -- "No (>= 60s / count 20)" --> ResetStack["reset_wifi_stack:<br/>/etc/init.d/S39wifi restart (no rmmod)<br/>+ /etc/init.d/S41dhcpcd restart"]
+    Stage1 -- "Yes" --> WpaReassoc["wpa_cli scan && sleep 2 &&<br/>wpa_cli reassociate"]
+    Stage1 -- "No (>= 60s / count 20)" --> ResetStack["reset_wifi_stack:<br/>S39wifi restart (no rmmod)<br/>+ S41dhcpcd restart"]
     ResetStack --> CheckMissing{"wlan0 missing or<br/>3 resets failed (~3m)?"}
-    CheckMissing -- "Yes" --> Reboot["maybe_rate_limited_reboot<br/>(max 1 reboot per 30 min)"]
+    CheckMissing -- "Yes" --> Reboot["maybe_rate_limited_reboot<br/>(uptime >= 180s, max 1/30m, reboot -f fallback)"]
     CheckMissing -- "No" --> Loop
 ```
 
@@ -111,11 +118,13 @@ flowchart TD
 | [`files/etc/init.d/S30dbus`](./files/etc/init.d/S30dbus) | Hardened D-Bus init script that persists `/etc/machine-id` across reboots |
 | [`files/etc/init.d/S39wifi`](./files/etc/init.d/S39wifi) | Hardened Wi-Fi init script (prevents `multi_wifi_load_driver station 0` SDIO power-down race and disables `wlan0` power save) |
 | [`files/etc/init.d/S41dhcpcd`](./files/etc/init.d/S41dhcpcd) | Hardened `udhcpc` init script (fixes `2&>1` redirection bug, creates `/var/lib/ntp`, increases DHCP timeout to `-A 5 -T 3 -t 5`) |
-| [`files/etc/init.d/S99ha-speaker`](./files/etc/init.d/S99ha-speaker) | Hardened service supervisor (fixes `DISABLE_VOICE` NTP boot race, adds TCP `:6053` watchdog, exports D-Bus/XDG env, prunes `/var/pulse`) |
-| [`files/usr/share/thirdreality/script/netmonitor`](./files/usr/share/thirdreality/script/netmonitor) | Hardened self-healing network monitor v2 (fixes `ssidCheck()` false positive, adds staged `wpa_cli` / `S39wifi` / `S41dhcpcd` / reboot recovery and local gateway fallback) |
+| [`files/etc/init.d/S99ha-speaker`](./files/etc/init.d/S99ha-speaker) | Hardened `1.02.07`-rebased service supervisor (preserves `S04speaker-crash`, `network-policy.sh`, `NTP_DONE`/`SPEAKER_READY`, `pulseaudio` backoff; adds hung-`netmonitor` heartbeat watchdog, 60s TCP `:6053` watchdog, D-Bus/XDG env, and `/var/pulse` pruning) |
+| [`files/usr/share/thirdreality/script/netmonitor`](./files/usr/share/thirdreality/script/netmonitor) | Self-healing local-only network monitor v3 (rebased on `1.02.07`, no external `curl`, monotonic `/proc/uptime` heartbeat, silent-link-death recovery, DHCP escalation, staged `wpa_cli` / `S39wifi` / `S41dhcpcd` / rate-limited `reboot -f` recovery) |
 | [`files/usr/share/udhcpc/default.script.d/disable-wifi-powersave`](./files/usr/share/udhcpc/default.script.d/disable-wifi-powersave) | Executable (`0755`) DHCP bound/renew hook that disables BCM43438 Wi-Fi power save |
-| [`stock-1.02.04/`](./stock-1.02.04/) | Unmodified stock Firmware `1.02.04` reference files extracted from `/rom` |
-| [`patches/thirdreality-speaker-1.02.04-hardening.patch`](./patches/thirdreality-speaker-1.02.04-hardening.patch) | Unified diff (`diff -ruN`) comparing `stock-1.02.04/` against `files/` |
+| [`stock-1.02.07/`](./stock-1.02.07/) | Unmodified stock Firmware `1.02.07` reference files extracted from `/rom` |
+| [`stock-1.02.04/`](./stock-1.02.04/) | Unmodified stock Firmware `1.02.04` reference files (historical baseline) |
+| [`patches/thirdreality-speaker-1.02.07-hardening.patch`](./patches/thirdreality-speaker-1.02.07-hardening.patch) | Unified diff (`diff -ruN`) comparing `stock-1.02.07/` against `files/` |
+| [`patches/thirdreality-speaker-1.02.04-hardening.patch`](./patches/thirdreality-speaker-1.02.04-hardening.patch) | Legacy unified diff comparing `stock-1.02.04/` against the earlier `1.02.04+milliner2` patch set |
 | [`scripts/apply-speaker-patches.sh`](./scripts/apply-speaker-patches.sh) | Automated over-the-air ADB installer (`--wait` and `--dry-run` supported) |
 | [`scripts/check-speaker-status.sh`](./scripts/check-speaker-status.sh) | Diagnostic health reporter and SHA-256 patch verifier |
 | [`scripts/revert-speaker-patches.sh`](./scripts/revert-speaker-patches.sh) | Reverts OverlayFS upper-layer overrides back to stock `/rom` files |
@@ -143,12 +152,14 @@ Example output:
 Speaker Diagnostic Report: 192.168.1.250
 --------------------------------------------------------------------------------
   Device Name      : 3RSPK-A8E29151C8D1 (3RAB01090D)
-  Firmware / Kernel: 1.02.04 / Linux 5.4.180
-  Uptime           :  17:10:05 up 44 min,  load average: 2.17, 1.99, 1.77
+  Firmware / Kernel: 1.02.07 / Linux 5.4.180
+  Uptime           :  12:10:05 up 12 min,  load average: 1.85, 1.72, 1.44
   wlan0 MAC / IPv4 : a8:e2:91:51:c8:d1 / 192.168.1.250/23 (gw: 192.168.0.1)
-  Wi-Fi Link       : SSID=MyHomeWiFi, BSSID=2e:70:4e:31:30:ba, Signal=-28 dBm
+  Wi-Fi Link       : SSID=MyHomeWiFi, BSSID=2e:70:4e:31:30:ba, Signal=-37 dBm
   Wi-Fi Power Save : off (udhcpc hook mode: executable (+x))
-  netmonitor State : connected
+  netmonitor State : connected (heartbeat: ok (age 4s, val=716s))
+  Daemons          : S99ha-speaker PID=1240 (running), netmonitor PID=1245 (running)
+  Crash Archive    : 0 (clean)
   D-Bus machine-id : /etc=388469b27ed09b44a9d023da6ae2c934 (matches /var/lib/dbus: YES)
   /var/pulse Files : 5 files
   TCP Ports        : :6053 (ESPHome API)=LISTENING, :8928 (Sendspin)=LISTENING
@@ -182,7 +193,7 @@ To preview which files would change without modifying the speaker:
 
 ### 3. Revert a Speaker to Stock Firmware Files
 
-Because all modifications reside in `/data/overlay/upper` on top of the read-only `/rom` UBIFS image, you can revert to stock `1.02.04` at any time:
+Because all modifications reside in `/data/overlay/upper` on top of the read-only `/rom` UBIFS image, you can revert to stock `1.02.07` at any time:
 
 ```bash
 ./scripts/revert-speaker-patches.sh 192.168.1.250

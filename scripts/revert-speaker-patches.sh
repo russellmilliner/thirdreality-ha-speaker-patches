@@ -4,7 +4,7 @@
 #
 # Reverts a ThirdReality Home Assistant Speaker (3RAB01090D) back to stock
 # /rom firmware files by removing the OverlayFS upper-layer overrides and
-# restarting netmonitor.
+# restarting S99ha-speaker.
 #
 # Usage:
 #   ./scripts/revert-speaker-patches.sh <speaker_ip> [<speaker_ip_2> ...]
@@ -31,7 +31,7 @@ for host in "$@"; do
               /data/overlay/upper/usr/share/udhcpc/default.script.d/disable-wifi-powersave
         sync
         mount -o remount / 2>/dev/null || true
-        start-stop-daemon -S -b -x /etc/init.d/S99ha-speaker -- netmonitor restart
+        start-stop-daemon -S -b -x /etc/init.d/S99ha-speaker -- restart
     ' </dev/null
     echo "[+] Reverted ${ip_only} to stock /rom scripts (reboot speaker to ensure clean lowerdir lookup)."
 done

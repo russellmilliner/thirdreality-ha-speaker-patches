@@ -2,7 +2,7 @@
 # ==============================================================================
 # apply-speaker-patches.sh
 #
-# Deploys the ThirdReality Home Assistant Speaker (3RAB01090D, Firmware 1.02.04)
+# Deploys the ThirdReality Home Assistant Speaker (3RAB01090D, Firmware 1.02.07+milliner3)
 # Wi-Fi, SDIO, DHCP, D-Bus, and Voice Assistant reliability patches over ADB.
 #
 # DISCLAIMER: COMPLETELY DIAGNOSED AND DEVELOPED BY AI (GOOGLE GEMINI 4 ARGON).
@@ -192,10 +192,18 @@ deploy_to_speaker() {
         sync
     " </dev/null
 
-    # 4. Restart netmonitor cleanly in the background without dropping Wi-Fi or voice-assistant
-    echo "[*] Restarting netmonitor daemon..."
-    adb -s "${adb_target}" shell "start-stop-daemon -S -b -x /etc/init.d/S99ha-speaker -- netmonitor restart" </dev/null
-    sleep 2
+    # 4. Restart S99ha-speaker cleanly so both the rebased supervisor and netmonitor run
+    echo "[*] Restarting S99ha-speaker supervisor and netmonitor..."
+    adb -s "${adb_target}" shell "start-stop-daemon -S -b -x /etc/init.d/S99ha-speaker -- restart" </dev/null
+    local wait_i=0 ready_out
+    while [[ "${wait_i}" -lt 15 ]]; do
+        ready_out="$(adb -s "${adb_target}" shell 'test -s /tmp/netmonitor.heartbeat && netstat -tlne 2>/dev/null | grep -q ":6053 " && echo READY' </dev/null 2>/dev/null | tr -d '\r' || true)"
+        if [[ "${ready_out}" == *"READY"* ]]; then
+            break
+        fi
+        sleep 1
+        wait_i=$((wait_i + 1))
+    done
 
     echo "[+] Successfully patched ${spk_name} (${ip_only})!"
     "${SCRIPT_DIR}/check-speaker-status.sh" "${ip_only}"

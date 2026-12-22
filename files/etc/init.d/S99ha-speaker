@@ -1,12 +1,15 @@
 #!/bin/sh
 #
 # S99ha-speaker: unified init script and service monitor for HA speaker.
+# Rebased on ThirdReality 1.02.07 with hardened env/HUP handling, persistent
+# D-Bus machine-id / /var/pulse pruning, hung-netmonitor heartbeat watchdog,
+# TCP :6053 listener watchdog, and rate-limited reboot fallback.
 #
 # Manages:
-#   - netmonitor       (WiFi/internet connectivity state machine)
+#   - netmonitor       (local Wi-Fi/IP state monitor & self-healer)
 #   - voice-assistant  (/usr/bin/linux-voice-assistant-cpp, includes the
 #                       Sendspin music player)
-#   - pulseaudio       (reboot device if it dies)
+#   - pulseaudio       (restart the audio daemon if it dies)
 #
 # Usage:
 #   S99ha-speaker start|stop|restart
@@ -19,6 +22,9 @@ MONITOR_PIDFILE=$PIDDIR/ha-speaker.pid
 NETMONITOR_PIDFILE=$PIDDIR/netmonitor.pid
 VOICE_PIDFILE=$PIDDIR/voice-assistant.pid
 DEVICE_CONF="/data/conf/device.json"
+NETMONITOR_HEARTBEAT=/tmp/netmonitor.heartbeat
+NETMONITOR_STALE_SEC=180
+LAST_REBOOT_FILE="/data/conf/.last_wifi_reboot"
 
 export XDG_CONFIG_HOME=/var
 export XDG_RUNTIME_DIR=/run
@@ -33,6 +39,9 @@ CHECK_INTERVAL=10
 # Removed by:  S99ha-speaker <service> start
 DISABLE_NETMONITOR=/tmp/ha_disable_netmonitor
 DISABLE_VOICE=/tmp/ha_disable_voice
+NTP_DONE=/tmp/ha_initial_ntp_done
+SPEAKER_READY=/tmp/ha_speaker_ready
+. /usr/share/thirdreality/script/network-policy.sh
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -43,8 +52,45 @@ is_running() {
     [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null
 }
 
-is_voice_port_listening() {
-    netstat -tlne 2>/dev/null | grep -q ":6053 "
+uptime_sec() {
+    local up
+    read -r up _ < /proc/uptime 2>/dev/null || up=0
+    echo "${up%%.*}"
+}
+
+maybe_rate_limited_reboot() {
+    local up now last diff
+    up="$(uptime_sec)"
+    if [ "$up" -lt 300 ]; then
+        logger -t S99ha-speaker "Deferring recovery reboot until uptime >= 300s (current: ${up}s)" 2>/dev/null || true
+        return 0
+    fi
+
+    now="$(date +%s 2>/dev/null || echo 0)"
+    if [ -f "$LAST_REBOOT_FILE" ]; then
+        last="$(cat "$LAST_REBOOT_FILE" 2>/dev/null || echo 0)"
+        case "$last" in
+            ''|*[!0-9]*) last=0 ;;
+        esac
+        diff=$((now - last))
+        if [ "$diff" -lt 0 ]; then
+            if [ "$up" -lt 600 ]; then
+                logger -t S99ha-speaker "Clock behind last reboot timestamp; deferring reboot until uptime >= 600s (${up}s)" 2>/dev/null || true
+                return 0
+            fi
+        elif [ "$diff" -lt 1800 ]; then
+            logger -t S99ha-speaker "Rate-limiting recovery reboot (${diff}s since last reboot < 1800s)" 2>/dev/null || true
+            return 0
+        fi
+    fi
+
+    printf '%s\n' "$now" > "$LAST_REBOOT_FILE"
+    sync
+    logger -t S99ha-speaker "Repeated netmonitor hangs detected; rebooting speaker..." 2>/dev/null || true
+    /sbin/reboot
+    sleep 15
+    sync
+    /sbin/reboot -f
 }
 
 # ---------------------------------------------------------------------------
@@ -53,7 +99,7 @@ is_voice_port_listening() {
 
 start_netmonitor() {
     is_running "$NETMONITOR_PIDFILE" && return 0
-    rm -f "$NETMONITOR_PIDFILE" "$DISABLE_NETMONITOR"
+    rm -f "$NETMONITOR_PIDFILE" "$DISABLE_NETMONITOR" "$NETMONITOR_HEARTBEAT"
     nohup /usr/share/thirdreality/script/netmonitor >/dev/null 2>&1 </dev/null &
     echo $! > "$NETMONITOR_PIDFILE"
 }
@@ -63,86 +109,139 @@ stop_netmonitor() {
     if is_running "$NETMONITOR_PIDFILE"; then
         kill "$(cat "$NETMONITOR_PIDFILE")" 2>/dev/null
     fi
-    rm -f "$NETMONITOR_PIDFILE"
+    rm -f "$NETMONITOR_PIDFILE" "$NETMONITOR_HEARTBEAT"
 }
 
 # ---------------------------------------------------------------------------
 # voice-assistant
 # ---------------------------------------------------------------------------
 
-start_voice_assistant() {
+start_voice_assistant() (
+    flock -x 7 || exit 1
+    mkdir -p "$PIDDIR"
+    if [ "$1" = auto ]; then
+        [ ! -f "$DISABLE_VOICE" ] || return 0
+    else
+        rm -f "$DISABLE_VOICE"
+    fi
+    # An early explicit start enables the service; the monitor starts it
+    # once Wi-Fi is ready and hardware setup / the initial NTP attempt have completed.
+    [ -f "$SPEAKER_READY" ] && [ -f "$NTP_DONE" ] && wifi_local_ready || return 0
     is_running "$VOICE_PIDFILE" && return 0
+    # An explicit stop removes the pidfile. A stale one means an unexpected
+    # exit. Do not delay the restart or let the collector inherit the lock.
+    local started
+    if [ -f "$VOICE_PIDFILE" ] && [ -x /etc/init.d/S04speaker-crash ] &&
+       [ -f "$VOICE_PIDFILE.since" ] && read -r started < "$VOICE_PIDFILE.since"; then
+        /etc/init.d/S04speaker-crash voice "$started" 7>&- &
+    fi
     rm -f "$VOICE_PIDFILE" "$DISABLE_VOICE"
 
     # Restart avahi so it picks up the new hostname and sendspin.service.
-    /etc/init.d/S50avahi-daemon stop 2>/dev/null
-    /etc/init.d/S50avahi-daemon start 2>/dev/null
+    /etc/init.d/S50avahi-daemon stop 7>&- 2>/dev/null
+    /etc/init.d/S50avahi-daemon start 7>&- 2>/dev/null
 
     local spk_name
     spk_name=$(jq -r '.device.name // "thirdreality-speaker"' "$DEVICE_CONF")
+    read -r started _ < /proc/uptime && echo "$started" > "$VOICE_PIDFILE.since"
     nohup /usr/bin/linux-voice-assistant-cpp \
         --name "$spk_name" \
-        --port 6053 >/dev/null 2>&1 </dev/null &
+        --port 6053 >/dev/null 2>&1 </dev/null 7>&- &
     echo $! > "$VOICE_PIDFILE"
-}
+) 7>/tmp/ha_voice.lock
 
-stop_voice_assistant() {
+stop_voice_assistant() (
+    flock -x 7 || exit 1
     touch "$DISABLE_VOICE"
     if is_running "$VOICE_PIDFILE"; then
         kill "$(cat "$VOICE_PIDFILE")" 2>/dev/null
         sleep 1
         kill -9 "$(cat "$VOICE_PIDFILE")" 2>/dev/null
     fi
-    rm -f "$VOICE_PIDFILE"
-}
+    rm -f "$VOICE_PIDFILE" "$VOICE_PIDFILE.since"
+) 7>/tmp/ha_voice.lock
 
 # ---------------------------------------------------------------------------
 # Monitor loop
 # ---------------------------------------------------------------------------
 
 monitor_loop() {
-    local voice_port_fail_count=0
+    local pulse_retry_ticks=0 pulse_backoff=1
+    local netmon_hang_count=0 voice_port_fail_count=0
+    local hb_sec now_sec age
     while true; do
-        # 1. netmonitor
-        if [ ! -f "$DISABLE_NETMONITOR" ] && ! is_running "$NETMONITOR_PIDFILE"; then
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] netmonitor not running, restarting..."
-            start_netmonitor
+        # 1. netmonitor liveness + stale-heartbeat hang watchdog.
+        # Runs FIRST and avoids calling iw/ip/ping so a wedged dhd driver
+        # cannot block detection of a hung netmonitor process.
+        if [ ! -f "$DISABLE_NETMONITOR" ]; then
+            if ! is_running "$NETMONITOR_PIDFILE"; then
+                logger -t S99ha-speaker "netmonitor not running, restarting..." 2>/dev/null || true
+                start_netmonitor
+            elif [ -s "$NETMONITOR_HEARTBEAT" ]; then
+                hb_sec=""
+                read -r hb_sec < "$NETMONITOR_HEARTBEAT" 2>/dev/null || hb_sec=""
+                case "$hb_sec" in
+                    ''|*[!0-9]*) hb_sec="" ;;
+                esac
+                if [ -n "$hb_sec" ]; then
+                    now_sec="$(uptime_sec)"
+                    age=$((now_sec - hb_sec))
+                    if [ "$age" -ge "$NETMONITOR_STALE_SEC" ]; then
+                        netmon_hang_count=$((netmon_hang_count + 1))
+                        logger -t S99ha-speaker "netmonitor heartbeat stale (${age}s, hang #${netmon_hang_count})" 2>/dev/null || true
+                        kill -9 "$(cat "$NETMONITOR_PIDFILE")" 2>/dev/null || true
+                        rm -f "$NETMONITOR_PIDFILE" "$NETMONITOR_HEARTBEAT"
+                        if [ "$netmon_hang_count" -ge 2 ]; then
+                            maybe_rate_limited_reboot
+                        fi
+                        start_netmonitor
+                    else
+                        netmon_hang_count=0
+                    fi
+                fi
+            fi
         fi
 
-        # Guard against boot race with ntpdate.sh: if ntpd is already running,
-        # ntpdate.sh has finished, so clear any stale boot DISABLE_VOICE lock.
-        if [ -f "$DISABLE_VOICE" ] && [ ! -f /tmp/ha_manual_stop_voice ] && pidof ntpd > /dev/null 2>&1; then
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] ntpd active; clearing boot DISABLE_VOICE lock..."
-            rm -f "$DISABLE_VOICE"
+        # 2. Initial first-connection chime (short-circuits once flag file exists)
+        if [ ! -f /data/first_wifi_connected ] && [ -f "$NTP_DONE" ] && wifi_local_ready; then
+            touch /data/first_wifi_connected
+            paplay /usr/share/thirdreality/audio/ready_to_connect_ha.wav &
         fi
 
-        # 2. voice-assistant
-        if [ ! -f "$DISABLE_VOICE" ]; then
+        # 3. voice-assistant liveness + TCP :6053 listener watchdog
+        if [ -f "$NTP_DONE" ] && [ ! -f "$DISABLE_VOICE" ]; then
             if ! is_running "$VOICE_PIDFILE"; then
-                echo "[$(date '+%Y-%m-%d %H:%M:%S')] voice-assistant not running, restarting..."
-                voice_port_fail_count=0
-                start_voice_assistant
-            elif is_voice_port_listening; then
+                if wifi_local_ready; then
+                    logger -t S99ha-speaker "voice-assistant not running, restarting..." 2>/dev/null || true
+                    voice_port_fail_count=0
+                    start_voice_assistant auto
+                fi
+            elif netstat -tlne 2>/dev/null | grep -q ":6053 "; then
                 voice_port_fail_count=0
             else
                 voice_port_fail_count=$((voice_port_fail_count + 1))
-                if [ $voice_port_fail_count -ge 3 ]; then
-                    echo "[$(date '+%Y-%m-%d %H:%M:%S')] voice-assistant port 6053 not listening for 30s, restarting..."
+                if [ "$voice_port_fail_count" -ge 6 ]; then
+                    logger -t S99ha-speaker "voice-assistant port 6053 not listening for 60s, restarting..." 2>/dev/null || true
                     stop_voice_assistant
                     rm -f "$DISABLE_VOICE"
                     sleep 1
-                    start_voice_assistant
+                    start_voice_assistant auto
                     voice_port_fail_count=0
                 fi
             fi
         fi
 
-        # 3. pulseaudio
-        if ! pidof pulseaudio > /dev/null 2>&1; then
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] pulseaudio died, rebooting..."
-            sync
-            sleep 3
-            reboot -f
+        # 4. pulseaudio (1.02.07 non-reboot backoff restart)
+        if pidof pulseaudio >/dev/null 2>&1; then
+            pulse_retry_ticks=0
+            pulse_backoff=1
+        elif [ "$pulse_retry_ticks" -gt 0 ]; then
+            pulse_retry_ticks=$((pulse_retry_ticks - 1))
+        else
+            logger -t S99ha-speaker "pulseaudio unavailable, restarting audio service..." 2>/dev/null || true
+            /etc/init.d/S50pulseaudio start
+            pulse_retry_ticks=$((pulse_backoff - 1))
+            [ "$pulse_backoff" -ge 4 ] || pulse_backoff=$((pulse_backoff * 2))
         fi
 
         sleep $CHECK_INTERVAL
@@ -174,22 +273,17 @@ start() {
         done
     fi
 
+    rm -f "$SPEAKER_READY"
     /usr/share/thirdreality/script/setup_env.sh
 
-    NETWORK_STATUS=$(jq -r '.network.status // "disconnected"' "$DEVICE_CONF" 2>/dev/null)
-    if [ "$NETWORK_STATUS" = "disconnected" ]; then
+    if ! wifi_local_ready; then
         /etc/init.d/S44bluetooth up
         paplay /usr/share/thirdreality/audio/setup_mode.wav &
     fi
 
-    rm -f /tmp/ha_manual_stop_voice
-    # voice-assistant requires network (NTP sync). Disable it at boot only if
-    # ntpdate.sh hasn't already completed and started ntpd.
-    if ! pidof ntpd > /dev/null 2>&1 && ! is_running "$VOICE_PIDFILE"; then
-        touch "$DISABLE_VOICE"
-    else
-        rm -f "$DISABLE_VOICE"
-    fi
+    # S49 publishes completion even if sync fails. Never overwrite a
+    # manual stop or a completion that arrived before S99.
+    touch "$SPEAKER_READY"
 
     start_netmonitor
 
@@ -200,6 +294,7 @@ start() {
 }
 
 stop() {
+    rm -f "$SPEAKER_READY"
     if is_running "$MONITOR_PIDFILE"; then
         kill "$(cat "$MONITOR_PIDFILE")" 2>/dev/null
         echo "ha-speaker stopped (PID: $(cat "$MONITOR_PIDFILE"))"
@@ -208,11 +303,10 @@ stop() {
     fi
     rm -f "$MONITOR_PIDFILE"
 
-    /etc/init.d/S44bluetooth stop
     stop_voice_assistant
     stop_netmonitor
     # Clear disable flags so next start brings everything up
-    rm -f "$DISABLE_NETMONITOR" "$DISABLE_VOICE" /tmp/ha_manual_stop_voice
+    rm -f "$DISABLE_NETMONITOR" "$DISABLE_VOICE"
 }
 
 restart() {
@@ -239,9 +333,9 @@ service_cmd() {
             ;;
         voice-assistant)
             case "$action" in
-                start)   rm -f /tmp/ha_manual_stop_voice; start_voice_assistant ;;
-                stop)    touch /tmp/ha_manual_stop_voice; stop_voice_assistant ;;
-                restart) rm -f /tmp/ha_manual_stop_voice; stop_voice_assistant; sleep 1; start_voice_assistant ;;
+                start)   start_voice_assistant ;;
+                stop)    stop_voice_assistant ;;
+                restart) stop_voice_assistant; sleep 1; start_voice_assistant ;;
                 *) echo "Usage: $0 voice-assistant {start|stop|restart}"; exit 1 ;;
             esac
             ;;

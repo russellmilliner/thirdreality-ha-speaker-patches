@@ -61,6 +61,28 @@ check_speaker() {
         PORT_6053=$(netstat -tlne 2>/dev/null | grep -q ":6053 " && echo "LISTENING" || echo "DOWN")
         PORT_8928=$(netstat -tlne 2>/dev/null | grep -q ":8928 " && echo "LISTENING" || echo "DOWN")
         HOOK_PERM=$([ -x /usr/share/udhcpc/default.script.d/disable-wifi-powersave ] && echo "executable (+x)" || echo "NOT EXECUTABLE (0644)")
+        MON_PID=$(cat /var/run/thirdreality/ha-speaker.pid 2>/dev/null || echo "missing")
+        MON_ALIVE=$([ "$MON_PID" != "missing" ] && kill -0 "$MON_PID" 2>/dev/null && echo "running" || echo "DOWN")
+        NET_PID=$(cat /var/run/thirdreality/netmonitor.pid 2>/dev/null || echo "missing")
+        NET_ALIVE=$([ "$NET_PID" != "missing" ] && kill -0 "$NET_PID" 2>/dev/null && echo "running" || echo "DOWN")
+        if [ -s /tmp/netmonitor.heartbeat ]; then
+            read -r UP_RAW _ < /proc/uptime 2>/dev/null || UP_RAW=0
+            UP_SEC=${UP_RAW%%.*}
+            read -r HB_SEC < /tmp/netmonitor.heartbeat 2>/dev/null || HB_SEC=""
+            case "$HB_SEC" in
+                ""|*[!0-9]*) HB_STATUS="invalid ($HB_SEC)" ;;
+                *) HB_STATUS="ok (age $((UP_SEC - HB_SEC))s, val=${HB_SEC}s)" ;;
+            esac
+        else
+            HB_STATUS="missing"
+        fi
+        if [ -d /data/speaker-crash ]; then
+            CRASH_FILES=$(ls -1 /data/speaker-crash 2>/dev/null | tr "\n" " " | sed "s/ $//")
+            CRASH_COUNT=$(ls -1 /data/speaker-crash 2>/dev/null | wc -l)
+            CRASH_STATUS="${CRASH_COUNT} file(s)${CRASH_FILES:+ (${CRASH_FILES})}"
+        else
+            CRASH_STATUS="0 (clean)"
+        fi
 
         echo "  Device Name      : ${SPK_NAME} (${MODEL_ID})"
         echo "  Firmware / Kernel: ${FW_VER} / $(uname -sr)"
@@ -68,7 +90,9 @@ check_speaker() {
         echo "  wlan0 MAC / IPv4 : ${MAC_ADDR} / ${IPV4_ADDR:-none} (gw: ${GW_ADDR:-none})"
         echo "  Wi-Fi Link       : SSID=${SSID:-none}, BSSID=${BSSID:-none}, Signal=${SIGNAL:-n/a}"
         echo "  Wi-Fi Power Save : ${PWR_SAVE:-unknown} (udhcpc hook mode: ${HOOK_PERM})"
-        echo "  netmonitor State : ${NET_STATUS}"
+        echo "  netmonitor State : ${NET_STATUS} (heartbeat: ${HB_STATUS})"
+        echo "  Daemons          : S99ha-speaker PID=${MON_PID} (${MON_ALIVE}), netmonitor PID=${NET_PID} (${NET_ALIVE})"
+        echo "  Crash Archive    : ${CRASH_STATUS}"
         echo "  D-Bus machine-id : /etc=${MID_ETC} (matches /var/lib/dbus: $([ \"$MID_ETC\" = \"$MID_DBUS\" ] && echo YES || echo NO))"
         echo "  /var/pulse Files : ${PULSE_COUNT} files"
         echo "  TCP Ports        : :6053 (ESPHome API)=${PORT_6053}, :8928 (Sendspin)=${PORT_8928}"

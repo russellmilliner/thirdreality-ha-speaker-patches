@@ -1,0 +1,254 @@
+#!/bin/sh
+#
+# S99ha-speaker: unified init script and service monitor for HA speaker.
+#
+# Manages:
+#   - netmonitor       (local Wi-Fi/IP state monitor)
+#   - voice-assistant  (/usr/bin/linux-voice-assistant-cpp, includes the
+#                       Sendspin music player)
+#   - pulseaudio       (restart the audio daemon if it dies)
+#
+# Usage:
+#   S99ha-speaker start|stop|restart
+#   S99ha-speaker <service> start|stop|restart
+#
+# Services: netmonitor, voice-assistant
+
+PIDDIR=/var/run/thirdreality
+MONITOR_PIDFILE=$PIDDIR/ha-speaker.pid
+NETMONITOR_PIDFILE=$PIDDIR/netmonitor.pid
+VOICE_PIDFILE=$PIDDIR/voice-assistant.pid
+DEVICE_CONF="/data/conf/device.json"
+
+CHECK_INTERVAL=10
+
+# Disable flag files: when present, the monitor loop skips restarting that service.
+# Created by:  S99ha-speaker <service> stop
+# Removed by:  S99ha-speaker <service> start
+DISABLE_NETMONITOR=/tmp/ha_disable_netmonitor
+DISABLE_VOICE=/tmp/ha_disable_voice
+NTP_DONE=/tmp/ha_initial_ntp_done
+SPEAKER_READY=/tmp/ha_speaker_ready
+. /usr/share/thirdreality/script/network-policy.sh
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+is_running() {
+    local pidfile="$1"
+    [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# netmonitor
+# ---------------------------------------------------------------------------
+
+start_netmonitor() {
+    is_running "$NETMONITOR_PIDFILE" && return 0
+    rm -f "$NETMONITOR_PIDFILE" "$DISABLE_NETMONITOR"
+    /usr/share/thirdreality/script/netmonitor &
+    echo $! > "$NETMONITOR_PIDFILE"
+}
+
+stop_netmonitor() {
+    touch "$DISABLE_NETMONITOR"
+    if is_running "$NETMONITOR_PIDFILE"; then
+        kill "$(cat "$NETMONITOR_PIDFILE")" 2>/dev/null
+    fi
+    rm -f "$NETMONITOR_PIDFILE"
+}
+
+# ---------------------------------------------------------------------------
+# voice-assistant
+# ---------------------------------------------------------------------------
+
+start_voice_assistant() (
+    flock -x 7 || exit 1
+    mkdir -p "$PIDDIR"
+    if [ "$1" = auto ]; then
+        [ ! -f "$DISABLE_VOICE" ] || return 0
+    else
+        rm -f "$DISABLE_VOICE"
+    fi
+    # An early explicit start enables the service; the monitor starts it
+    # once Wi-Fi is ready and hardware setup / the initial NTP attempt have completed.
+    [ -f "$SPEAKER_READY" ] && [ -f "$NTP_DONE" ] && wifi_local_ready || return 0
+    is_running "$VOICE_PIDFILE" && return 0
+    # An explicit stop removes the pidfile. A stale one means an unexpected
+    # exit. Do not delay the restart or let the collector inherit the lock.
+    local started
+    if [ -f "$VOICE_PIDFILE" ] && [ -x /etc/init.d/S04speaker-crash ] &&
+       [ -f "$VOICE_PIDFILE.since" ] && read -r started < "$VOICE_PIDFILE.since"; then
+        /etc/init.d/S04speaker-crash voice "$started" 7>&- &
+    fi
+    rm -f "$VOICE_PIDFILE" "$DISABLE_VOICE"
+
+    # Restart avahi so it picks up the new hostname and sendspin.service.
+    /etc/init.d/S50avahi-daemon stop 7>&- 2>/dev/null
+    /etc/init.d/S50avahi-daemon start 7>&- 2>/dev/null
+
+    local spk_name
+    spk_name=$(jq -r '.device.name // "thirdreality-speaker"' "$DEVICE_CONF")
+    read -r started _ < /proc/uptime && echo "$started" > "$VOICE_PIDFILE.since"
+    /usr/bin/linux-voice-assistant-cpp \
+        --name "$spk_name" \
+        --port 6053 7>&- &
+    echo $! > "$VOICE_PIDFILE"
+) 7>/tmp/ha_voice.lock
+
+stop_voice_assistant() (
+    flock -x 7 || exit 1
+    touch "$DISABLE_VOICE"
+    if is_running "$VOICE_PIDFILE"; then
+        kill "$(cat "$VOICE_PIDFILE")" 2>/dev/null
+        sleep 1
+        kill -9 "$(cat "$VOICE_PIDFILE")" 2>/dev/null
+    fi
+    rm -f "$VOICE_PIDFILE" "$VOICE_PIDFILE.since"
+) 7>/tmp/ha_voice.lock
+
+# ---------------------------------------------------------------------------
+# Monitor loop
+# ---------------------------------------------------------------------------
+
+monitor_loop() {
+    local pulse_retry_ticks=0 pulse_backoff=1
+    while true; do
+        if [ ! -f /data/first_wifi_connected ] && [ -f "$NTP_DONE" ] && wifi_local_ready; then
+            touch /data/first_wifi_connected
+            paplay /usr/share/thirdreality/audio/ready_to_connect_ha.wav &
+        fi
+
+        # 1. netmonitor
+        if [ ! -f "$DISABLE_NETMONITOR" ] && ! is_running "$NETMONITOR_PIDFILE"; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] netmonitor not running, restarting..."
+            start_netmonitor
+        fi
+
+        # 2. voice-assistant
+        if [ -f "$NTP_DONE" ] && [ ! -f "$DISABLE_VOICE" ] &&
+           ! is_running "$VOICE_PIDFILE" && wifi_local_ready; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] voice-assistant not running, restarting..."
+            start_voice_assistant auto
+        fi
+
+        # 3. pulseaudio
+        if pidof pulseaudio >/dev/null 2>&1; then
+            pulse_retry_ticks=0
+            pulse_backoff=1
+        elif [ "$pulse_retry_ticks" -gt 0 ]; then
+            pulse_retry_ticks=$((pulse_retry_ticks - 1))
+        else
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] pulseaudio unavailable, restarting audio service..."
+            /etc/init.d/S50pulseaudio start
+            pulse_retry_ticks=$((pulse_backoff - 1))
+            [ "$pulse_backoff" -ge 4 ] || pulse_backoff=$((pulse_backoff * 2))
+        fi
+
+        sleep $CHECK_INTERVAL
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Daemon lifecycle
+# ---------------------------------------------------------------------------
+
+start() {
+    mkdir -p "$PIDDIR"
+
+    if is_running "$MONITOR_PIDFILE"; then
+        echo "ha-speaker already running (PID: $(cat "$MONITOR_PIDFILE"))"
+        exit 0
+    fi
+
+    rm -f "$SPEAKER_READY"
+    /usr/share/thirdreality/script/setup_env.sh
+
+    if ! wifi_local_ready; then
+        /etc/init.d/S44bluetooth up
+        paplay /usr/share/thirdreality/audio/setup_mode.wav &
+    fi
+
+    # S49 publishes completion even if sync fails. Never overwrite a
+    # manual stop or a completion that arrived before S99.
+    touch "$SPEAKER_READY"
+
+    start_netmonitor
+
+    monitor_loop &
+    echo $! > "$MONITOR_PIDFILE"
+    echo "ha-speaker started (PID: $(cat "$MONITOR_PIDFILE"))"
+}
+
+stop() {
+    rm -f "$SPEAKER_READY"
+    if is_running "$MONITOR_PIDFILE"; then
+        kill "$(cat "$MONITOR_PIDFILE")" 2>/dev/null
+        echo "ha-speaker stopped (PID: $(cat "$MONITOR_PIDFILE"))"
+    else
+        echo "ha-speaker not running"
+    fi
+    rm -f "$MONITOR_PIDFILE"
+
+    stop_voice_assistant
+    stop_netmonitor
+    # Clear disable flags so next start brings everything up
+    rm -f "$DISABLE_NETMONITOR" "$DISABLE_VOICE"
+}
+
+restart() {
+    stop
+    sleep 1
+    start
+}
+
+# ---------------------------------------------------------------------------
+# Per-service subcommands:  S99ha-speaker <service> start|stop|restart
+# ---------------------------------------------------------------------------
+
+service_cmd() {
+    local svc="$1"
+    local action="$2"
+    case "$svc" in
+        netmonitor)
+            case "$action" in
+                start)   start_netmonitor ;;
+                stop)    stop_netmonitor ;;
+                restart) stop_netmonitor; sleep 1; start_netmonitor ;;
+                *) echo "Usage: $0 netmonitor {start|stop|restart}"; exit 1 ;;
+            esac
+            ;;
+        voice-assistant)
+            case "$action" in
+                start)   start_voice_assistant ;;
+                stop)    stop_voice_assistant ;;
+                restart) stop_voice_assistant; sleep 1; start_voice_assistant ;;
+                *) echo "Usage: $0 voice-assistant {start|stop|restart}"; exit 1 ;;
+            esac
+            ;;
+        *)
+            echo "Unknown service: $svc"
+            echo "Services: netmonitor, voice-assistant"
+            exit 1
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+case "$1" in
+    start)   start   ;;
+    stop)    stop    ;;
+    restart) restart ;;
+    netmonitor|voice-assistant)
+        service_cmd "$1" "$2"
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart}"
+        echo "       $0 {netmonitor|voice-assistant} {start|stop|restart}"
+        exit 1
+        ;;
+esac
